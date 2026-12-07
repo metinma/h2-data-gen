@@ -24,7 +24,21 @@ log = logging.getLogger("datagen")
 
 
 class SimulationError(Exception):
-    """A run finished but its result cannot be used."""
+    """A run finished but its result cannot be used.
+
+    last_day is the simulated time (days) PHREEQC had completed when the run
+    stopped, when it is known.
+    """
+
+    def __init__(self, message, last_day=None):
+        super().__init__(message)
+        self.last_day = last_day
+
+
+def last_completed_day(pqo_text):
+    """Time (days) of the last kinetic step in PHREEQC's output, or 0.0."""
+    times = re.findall(r"Incremented time:\s*([0-9.eE+-]+)\s*seconds", pqo_text)
+    return float(times[-1]) / 86400.0 if times else 0.0
 
 
 def items(value):
@@ -347,7 +361,13 @@ def run_phreeqc(text, tag):
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            raise SimulationError(f"timeout after {_W['timeout']} s")
+            try:
+                partial = Path(pqo).read_text(encoding=_W["encoding"], errors="replace")
+            except OSError:
+                partial = ""
+            raise SimulationError(
+                f"timeout after {_W['timeout']} s", last_completed_day(partial)
+            )
 
         out = Path(pqo).read_text(encoding=_W["encoding"])
         if _W["debug"]:
@@ -361,9 +381,11 @@ def run_phreeqc(text, tag):
             if ln.startswith("ERROR") and ln.strip() != "ERROR:"
         ]
         if errors:
-            raise SimulationError(" | ".join(errors[:3]))
+            raise SimulationError(" | ".join(errors[:3]), last_completed_day(out))
         if res.returncode != 0:
-            raise SimulationError(f"PHREEQC exit code {res.returncode}")
+            raise SimulationError(
+                f"PHREEQC exit code {res.returncode}", last_completed_day(out)
+            )
         version = re.search(
             r"\*\s*(PHREEQC[\w.\-]*)\s*\*", res.stdout + res.stderr + out
         )
@@ -434,7 +456,7 @@ def work(task):
         t = data[:, col[chk["time_column"]]]
         if t[-1] < chk["end_time_tolerance"] * _W["end_days"]:
             raise SimulationError(
-                f"stopped early at {t[-1]:.2f} of {_W['end_days']:.2f} d"
+                f"stopped early at {t[-1]:.2f} of {_W['end_days']:.2f} d", t[-1]
             )
 
         start = first_step(t)
@@ -458,6 +480,7 @@ def work(task):
     except SimulationError as e:
         res["status"] = "timeout" if str(e).startswith("timeout") else "failed"
         res["message"] = str(e)
+        res["last_day"] = e.last_day
     except (OSError, ValueError, KeyError, IndexError) as e:
         res["status"], res["message"] = "failed", f"{type(e).__name__}: {e}"
         if _W["debug"]:
@@ -546,12 +569,30 @@ def _table(header, lines):
     ]
 
 
+# Numbers that differ from run to run in PHREEQC's messages (step times,
+# residuals, totals): a decimal point or an exponent, not part of a name.
+_VARYING_NUMBER = re.compile(
+    r"(?<![\w.])[-+]?(?:\d+\.\d+|\.\d+|\d+(?=[eE][-+]?\d))(?:[eE][-+]?\d+)?"
+)
+
+
+def _pattern(message):
+    """A failure message with its run-specific numbers replaced by '…'."""
+    return " ".join(_VARYING_NUMBER.sub("…", message).split())
+
+
 def _stats(rows, name):
     """min, median, max of one quantity over some runs, as text."""
     v = [r[name] for r in rows]
     if not v:
         return ["-", "-", "-"]
     return [_num(min(v)), _num(float(np.median(v))), _num(max(v))]
+
+
+def _median(rows, name):
+    """Median of one quantity over some runs, as text."""
+    v = [r[name] for r in rows]
+    return _num(float(np.median(v))) if v else "-"
 
 
 def _id_ranges(ids):
@@ -581,6 +622,7 @@ def write_report(run_dir, cfg, meta, records, n_planned):
     params = cfg["parameters"]
     counts = {s: sum(res["status"] == s for _, res in records) for s in STATUSES}
     ok = [row for row, res in records if res["status"] == "success"]
+    not_ok = [row for row, res in records if res["status"] != "success"]
 
     out = [SEP, "Run", SEP, ""]
     out += [
@@ -602,10 +644,25 @@ def write_report(run_dir, cfg, meta, records, n_planned):
             if p["distribution"] in DISTRIBUTIONS
             else ["-", "-"]
         )
-        lines.append([name, p["distribution"], *bounds, *_stats(ok, name)])
-    lines += [[k, "derived", "-", "-", *_stats(ok, k)] for k in meta["derived_keys"]]
+        lines.append(
+            [name, p["distribution"], *bounds, *_stats(ok, name), _median(not_ok, name)]
+        )
+    lines += [
+        [k, "derived", "-", "-", *_stats(ok, k), _median(not_ok, k)]
+        for k in meta["derived_keys"]
+    ]
     out += _table(
-        ["parameter", "distribution", "low", "high", "min", "median", "max"], lines
+        [
+            "parameter",
+            "distribution",
+            "low",
+            "high",
+            "min",
+            "median",
+            "max",
+            "failed median",
+        ],
+        lines,
     )
 
     problems = [(row, res) for row, res in records if res["status"] != "success"]
@@ -613,14 +670,25 @@ def write_report(run_dir, cfg, meta, records, n_planned):
         out += _section("Flagged and Failed Runs")
         groups = {}
         for row, res in problems:
-            groups.setdefault((res["status"], res["message"]), []).append(row["sim_id"])
-        for (status, message), ids in sorted(groups.items(), key=lambda g: -len(g[1])):
+            message = res["message"]
+            if res["status"] != "timeout":
+                message = _pattern(message)
+            key = (res["status"], message)
+            groups.setdefault(key, []).append((row["sim_id"], res.get("last_day")))
+        for (status, message), runs in sorted(groups.items(), key=lambda g: -len(g[1])):
+            days = [d for _, d in runs if d is not None]
             out += [
-                f"{status}: {len(ids)} run{'s' if len(ids) > 1 else ''}",
+                f"{status}: {len(runs)} run{'s' if len(runs) > 1 else ''}",
                 f"  {message}",
-                f"  runs: {_id_ranges(ids)}",
-                "",
             ]
+            if days and min(days) == max(days):
+                out.append(f"  stopped after day {days[0]:.1f}")
+            elif days:
+                out.append(
+                    f"  stopped after day {min(days):.1f} to {max(days):.1f}"
+                    f" (median {float(np.median(days)):.1f})"
+                )
+            out += [f"  runs: {_id_ranges([i for i, _ in runs])}", ""]
 
     (run_dir / "report.txt").write_text("\n".join(out) + "\n", encoding="utf-8")
 
