@@ -6,6 +6,7 @@
 
 # Run folders created by datagen.py
 /models/*/runs/
+/data
 
 # Python bytecode cache
 __pycache__/
